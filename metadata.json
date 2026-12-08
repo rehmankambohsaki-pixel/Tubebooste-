@@ -1,0 +1,6 @@
+{
+  "name": "TubeBoost",
+  "description": "AI-powered SEO toolkit for YouTube creators with title, description, hashtag, media SEO, chat, image, and voice generation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

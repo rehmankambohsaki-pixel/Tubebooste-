@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="tb-bg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B0E24" />
+      <stop offset="55%" stop-color="#1E1348" />
+      <stop offset="100%" stop-color="#3B1564" />
+    </linearGradient>
+    <linearGradient id="tb-accent" x1="120" y1="120" x2="392" y2="392" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F43F5E" />
+      <stop offset="55%" stop-color="#8B5CF6" />
+      <stop offset="100%" stop-color="#38BDF8" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#tb-bg)" />
+  <rect x="20" y="20" width="472" height="472" rx="96" stroke="white" stroke-opacity="0.14" stroke-width="4" />
+  <path d="M168 152C168 136.6 184.7 127 198 134.8L374 238.8C387.1 246.5 387.1 265.5 374 273.2L198 377.2C184.7 385 168 375.4 168 360V152Z" fill="url(#tb-accent)" />
+  <path d="M214 212L292 256L214 300V212Z" fill="white" fill-opacity="0.92" />
+</svg>
