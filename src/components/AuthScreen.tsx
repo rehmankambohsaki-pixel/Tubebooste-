@@ -270,9 +270,18 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
             {error && (
               <div
                 role="alert"
-                className="mb-4 rounded-xl bg-rose-500/15 border border-rose-400/35 px-4 py-3 text-xs text-rose-200 leading-relaxed"
+                className="mb-4 rounded-xl bg-rose-500/15 border border-rose-400/35 px-4 py-3 text-xs text-rose-200 leading-relaxed space-y-2"
               >
-                {error}
+                <p>{error}</p>
+                {mode === 'signup' && error.toLowerCase().includes('already exists') && (
+                  <button
+                    type="button"
+                    onClick={() => switchMode('login')}
+                    className="text-violet-200 underline underline-offset-2 font-medium hover:text-white"
+                  >
+                    Switch to Log in
+                  </button>
+                )}
               </div>
             )}
 
@@ -300,7 +309,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
                     autoComplete="name"
                     value={fullName}
                     onChange={(e) => setFullName(e.target.value)}
-                    placeholder="Aman Kamboj"
+                    placeholder="Alexander Reid"
                     className="glass-input w-full min-h-[44px] rounded-xl px-3.5 text-sm text-white placeholder:text-slate-500"
                   />
                 </div>
@@ -318,7 +327,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
                   autoComplete="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder="creator@example.com"
+                  placeholder="alex@example.com"
                   className="glass-input w-full min-h-[44px] rounded-xl px-3.5 text-sm text-white placeholder:text-slate-500"
                 />
               </div>
@@ -439,7 +448,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
                           setUsername(e.target.value);
                           setUsernameEdited(true);
                         }}
-                        placeholder={suggestedHandle || 'aman_kamboj'}
+                        placeholder={suggestedHandle || 'alex_reid'}
                         className="glass-input w-full min-h-[44px] rounded-xl pl-8 pr-3.5 text-sm text-white placeholder:text-slate-500"
                       />
                     </div>

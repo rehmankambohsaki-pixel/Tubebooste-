@@ -325,7 +325,7 @@ app.post('/api/gemini/chat', async (req: Request, res: Response) => {
   }
 
   const preferredLang = (language ?? 'English').trim() || 'English';
-  const safeUserName = (userName ?? 'Aman Kamboj').replace(/[\r\n]/g, ' ').trim().slice(0, 60) || 'Aman Kamboj';
+  const safeUserName = (userName ?? 'Creator').replace(/[\r\n]/g, ' ').trim().slice(0, 60) || 'Creator';
   initSse(res);
 
   try {
@@ -666,10 +666,10 @@ function attachLiveWebSocketServer(httpServer: ReturnType<typeof createServer>) 
     const voiceName = VALID_LIVE_VOICES.has(rawVoice) ? rawVoice : 'Zephyr';
     const rawTargetLang = url.searchParams.get('target') || 'es';
     const targetLanguageCode = /^[a-z]{2,3}(-[A-Z]{2})?$/.test(rawTargetLang) ? rawTargetLang : 'es';
-    const rawUserName = (url.searchParams.get('name') || 'Aman Kamboj')
+    const rawUserName = (url.searchParams.get('name') || 'Creator')
       .replace(/[\r\n]/g, ' ')
       .trim()
-      .slice(0, 60) || 'Aman Kamboj';
+      .slice(0, 60) || 'Creator';
 
     let session: Awaited<ReturnType<ReturnType<typeof getLiveAi>['live']['connect']>> | null = null;
     let closed = false;

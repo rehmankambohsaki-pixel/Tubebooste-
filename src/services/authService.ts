@@ -26,6 +26,15 @@ import {
   OperationType,
 } from './firebase';
 
+auth.useDeviceLanguage();
+
+const inFlightProfiles = new Map<string, Promise<UserAccount>>();
+let activeSignUpLock: {
+  email: string;
+  fullName: string;
+  username?: string;
+} | null = null;
+
 export function suggestUsernameFromName(fullName: string): string {
   const cleaned = fullName
     .trim()
@@ -52,13 +61,17 @@ function mapFirebaseAuthError(err: unknown): Error {
 
   switch (code) {
     case 'auth/popup-closed-by-user':
-      return new Error('Google sign-in window was closed before completing.');
+      return new Error('Google sign-in popup was closed before finishing. Please try again and keep the popup open.');
     case 'auth/popup-blocked':
-      return new Error('Popup was blocked by your browser. Please allow popups for this site and try again.');
+      return new Error('Your browser blocked the Google sign-in popup. Please allow popups for this site and try again.');
     case 'auth/cancelled-popup-request':
-      return new Error('Sign-in request was cancelled. Please try again.');
+      return new Error('A previous Google sign-in popup was still open. Please click Continue with Google once.');
+    case 'auth/unauthorized-domain':
+      return new Error(
+        `This preview domain (${window.location.hostname}) is not authorized in Firebase Authentication -> Settings -> Authorized domains.`
+      );
     case 'auth/email-already-in-use':
-      return new Error('An account with this email already exists. Try logging in instead.');
+      return new Error('An account with this email already exists. Please log in instead or reset your password.');
     case 'auth/invalid-email':
       return new Error('Please enter a valid email address.');
     case 'auth/weak-password':
@@ -66,26 +79,39 @@ function mapFirebaseAuthError(err: unknown): Error {
     case 'auth/user-not-found':
     case 'auth/wrong-password':
     case 'auth/invalid-credential':
-      return new Error('Incorrect email or password. Please check your credentials or reset your password.');
+      return new Error('Incorrect email or password. Please check your credentials or use Forgot password.');
     case 'auth/too-many-requests':
-      return new Error('Too many attempts right now. Please wait a moment and try again.');
+      return new Error('Too many attempts right now. Please wait a minute and try again.');
     case 'auth/operation-not-allowed':
       return new Error(
-        `Email/Password sign-in is not enabled yet in Firebase Console (Project: ${FIREBASE_PROJECT_ID} -> Authentication -> Sign-in method -> Email/Password). Meanwhile, you can sign in instantly with Google.`
+        `Sign-in provider is not enabled yet in Firebase Console (Project: ${FIREBASE_PROJECT_ID} -> Authentication -> Sign-in method).`
       );
     case 'auth/network-request-failed':
-      return new Error('Network error while connecting to Firebase. Please check your internet connection.');
+      return new Error('Network error while connecting to Google Authentication. Please check your internet connection.');
     default:
       return new Error(message || 'Authentication failed. Please try again.');
   }
 }
 
-async function ensureUserProfile(
+async function resolveUserProfile(
   fbUser: FirebaseUser,
   overrides?: { fullName?: string; username?: string; provider?: string }
 ): Promise<UserAccount> {
   const path = `users/${fbUser.uid}`;
   const docRef = doc(db, 'users', fbUser.uid);
+
+  const lockMatch =
+    activeSignUpLock &&
+    fbUser.email &&
+    activeSignUpLock.email === fbUser.email.toLowerCase()
+      ? activeSignUpLock
+      : null;
+
+  const effectiveOverrides = {
+    fullName: overrides?.fullName || lockMatch?.fullName,
+    username: overrides?.username || lockMatch?.username,
+    provider: overrides?.provider || (lockMatch ? 'password' : undefined),
+  };
 
   let existingSnap;
   try {
@@ -93,17 +119,22 @@ async function ensureUserProfile(
   } catch (err) {
     const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
     if (msg.includes('offline') || msg.includes('unavailable')) {
-      const fallbackName = (overrides?.fullName || fbUser.displayName || fbUser.email?.split('@')[0] || 'Creator')
+      const fallbackName = (
+        effectiveOverrides.fullName ||
+        fbUser.displayName ||
+        fbUser.email?.split('@')[0] ||
+        'Creator'
+      )
         .trim()
         .slice(0, 120);
       return {
         id: fbUser.uid,
         fullName: fallbackName,
         email: (fbUser.email || '').slice(0, 200),
-        username: sanitizeUsername(overrides?.username, fallbackName),
+        username: sanitizeUsername(effectiveOverrides.username, fallbackName),
         defaultLanguage: 'English',
-        photoURL: fbUser.photoURL ?? undefined,
-        provider: overrides?.provider || fbUser.providerData?.[0]?.providerId,
+        photoURL: fbUser.photoURL && fbUser.photoURL.length <= 500 ? fbUser.photoURL : undefined,
+        provider: effectiveOverrides.provider || fbUser.providerData?.[0]?.providerId,
         emailVerified: fbUser.emailVerified,
         createdAt: Date.now(),
       };
@@ -117,24 +148,42 @@ async function ensureUserProfile(
       typeof data.createdAt?.toMillis === 'function' ? data.createdAt.toMillis() : Date.now();
     return {
       id: fbUser.uid,
-      fullName: String(data.fullName || fbUser.displayName || 'Aman Kamboj').slice(0, 120),
+      fullName: String(data.fullName || fbUser.displayName || 'Creator').slice(0, 120),
       email: String(data.email || fbUser.email || '').slice(0, 200),
-      username: String(data.username || sanitizeUsername(undefined, fbUser.displayName || 'creator')).slice(0, 60),
+      username: String(
+        data.username || sanitizeUsername(undefined, fbUser.displayName || 'creator')
+      ).slice(0, 60),
       defaultLanguage: String(data.defaultLanguage || 'English').slice(0, 40),
-      photoURL: typeof data.photoURL === 'string' && data.photoURL ? data.photoURL : fbUser.photoURL ?? undefined,
-      provider: typeof data.provider === 'string' ? data.provider : fbUser.providerData?.[0]?.providerId,
+      photoURL:
+        typeof data.photoURL === 'string' && data.photoURL
+          ? data.photoURL
+          : fbUser.photoURL && fbUser.photoURL.length <= 500
+            ? fbUser.photoURL
+            : undefined,
+      provider:
+        typeof data.provider === 'string' ? data.provider : fbUser.providerData?.[0]?.providerId,
       emailVerified: fbUser.emailVerified,
       createdAt: createdAtMs,
     };
   }
 
-  const fallbackName = (overrides?.fullName || fbUser.displayName || fbUser.email?.split('@')[0] || 'Creator')
+  const fallbackName = (
+    effectiveOverrides.fullName ||
+    fbUser.displayName ||
+    fbUser.email?.split('@')[0] ||
+    'Creator'
+  )
     .trim()
     .slice(0, 120);
   const email = (fbUser.email || `${fbUser.uid}@users.tubeboost.app`).trim().slice(0, 200);
-  const username = sanitizeUsername(overrides?.username, fallbackName);
-  const photoURL = (fbUser.photoURL || '').slice(0, 500);
-  const provider = (overrides?.provider || fbUser.providerData?.[0]?.providerId || 'password').slice(0, 40);
+  const username = sanitizeUsername(effectiveOverrides.username, fallbackName);
+  const photoURL =
+    fbUser.photoURL && fbUser.photoURL.length <= 500 ? fbUser.photoURL : '';
+  const provider = (
+    effectiveOverrides.provider ||
+    fbUser.providerData?.[0]?.providerId ||
+    'password'
+  ).slice(0, 40);
 
   const profilePayload: Record<string, unknown> = {
     uid: fbUser.uid,
@@ -171,6 +220,20 @@ async function ensureUserProfile(
     emailVerified: fbUser.emailVerified,
     createdAt: Date.now(),
   };
+}
+
+function ensureUserProfile(
+  fbUser: FirebaseUser,
+  overrides?: { fullName?: string; username?: string; provider?: string }
+): Promise<UserAccount> {
+  const existing = inFlightProfiles.get(fbUser.uid);
+  if (existing) return existing;
+
+  const task = resolveUserProfile(fbUser, overrides).finally(() => {
+    inFlightProfiles.delete(fbUser.uid);
+  });
+  inFlightProfiles.set(fbUser.uid, task);
+  return task;
 }
 
 export function subscribeToAuthChanges(
@@ -241,6 +304,7 @@ export async function signUpUser(params: {
     throw new Error('Please accept the Terms & Conditions to create your account.');
   }
 
+  activeSignUpLock = { email, fullName, username: params.username };
   try {
     const cred = await createUserWithEmailAndPassword(auth, email, password);
     await updateProfile(cred.user, { displayName: fullName }).catch(() => undefined);
@@ -252,9 +316,11 @@ export async function signUpUser(params: {
     });
   } catch (err) {
     if (err instanceof Error && err.message.startsWith('{')) {
-      throw err;
+      throw new Error('Account created, but profile sync had a permission issue. Please try logging in.');
     }
     throw mapFirebaseAuthError(err);
+  } finally {
+    activeSignUpLock = null;
   }
 }
 
@@ -274,7 +340,7 @@ export async function loginUser(params: {
     return await ensureUserProfile(cred.user);
   } catch (err) {
     if (err instanceof Error && err.message.startsWith('{')) {
-      throw err;
+      throw new Error('Signed in, but could not load profile from Firestore. Please retry.');
     }
     throw mapFirebaseAuthError(err);
   }

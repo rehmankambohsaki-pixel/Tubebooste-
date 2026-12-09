@@ -36,7 +36,7 @@ const STARTER_PROMPTS = [
 ];
 
 export const AiChatScreen: React.FC<AiChatScreenProps> = ({ user, onHistorySaved }) => {
-  const creatorName = user.fullName?.trim() || 'Aman Kamboj';
+  const creatorName = user.fullName?.trim() || 'Creator';
   const [sessionId, setSessionId] = useState(() => `chat_${Date.now()}`);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [draft, setDraft] = useState('');
