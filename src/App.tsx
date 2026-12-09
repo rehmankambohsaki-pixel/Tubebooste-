@@ -21,7 +21,7 @@ import { HistoryScreen } from './components/screens/HistoryScreen';
 import { MediaSeoScreen } from './components/screens/MediaSeoScreen';
 import { ProfileScreen } from './components/screens/ProfileScreen';
 import { SeoGeneratorScreen } from './components/screens/SeoGeneratorScreen';
-import { getCurrentUser, logoutUser } from './services/authService';
+import { logoutUser, subscribeToAuthChanges } from './services/authService';
 import {
   clearUserHistory,
   deleteHistoryItem,
@@ -40,8 +40,8 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'seo', label: 'SEO Generator', shortLabel: 'SEO', Icon: Sparkles },
   { id: 'media', label: 'Photo / Video SEO', shortLabel: 'Media', Icon: FileVideo },
   { id: 'studio', label: 'Trends & Script', shortLabel: 'Trends', Icon: TrendingUp },
-  { id: 'chat', label: 'AI Chat', shortLabel: 'Chat', Icon: MessageSquare },
-  { id: 'audio', label: 'Audio Studio', shortLabel: 'Audio', Icon: Volume2 },
+  { id: 'chat', label: 'Gemini AI Assistant', shortLabel: 'AI Voice', Icon: MessageSquare },
+  { id: 'audio', label: 'Audio & Translate', shortLabel: 'Audio', Icon: Volume2 },
   { id: 'history', label: 'History', shortLabel: 'History', Icon: Clock },
   { id: 'profile', label: 'Profile & Settings', shortLabel: 'Profile', Icon: User },
 ];
@@ -49,34 +49,56 @@ const NAV_ITEMS: NavItem[] = [
 const MOBILE_BOTTOM_TABS = NAV_ITEMS.slice(0, 5);
 
 function TubeBoostApp() {
-  const [user, setUser] = useState<UserAccount | null>(() => getCurrentUser());
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<UserAccount | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>('seo');
   const [historyItems, setHistoryItems] = useState<HistoryItem[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
+
+  useEffect(() => {
+    const unsubscribe = subscribeToAuthChanges(({ authReady: ready, user: nextUser }) => {
+      setAuthReady(ready);
+      setUser(nextUser);
+    });
+    return unsubscribe;
+  }, []);
 
   const refreshHistory = useCallback(async (userId: string) => {
     setHistoryLoading(true);
     try {
       const items = await getUserHistory(userId);
       setHistoryItems(items.filter((i) => i.type !== 'image'));
+    } catch (err) {
+      console.error('Failed to fetch history:', err);
     } finally {
       setHistoryLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    if (user) {
-      refreshHistory(user.id);
-    } else {
+    if (authReady && user) {
+      void refreshHistory(user.id);
+    } else if (authReady && !user) {
       setHistoryItems([]);
     }
-  }, [user, refreshHistory]);
+  }, [authReady, user, refreshHistory]);
 
-  const handleLogout = () => {
-    logoutUser();
+  const handleLogout = async () => {
+    await logoutUser();
     setUser(null);
     setActiveTab('seo');
   };
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen tubeboost-canvas flex flex-col items-center justify-center p-6 gap-4">
+        <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-rose-500 via-violet-600 to-sky-400 flex items-center justify-center shadow-lg shadow-violet-900/50 animate-pulse">
+          <Play className="w-5 h-5 text-white fill-white ml-0.5" />
+        </div>
+        <p className="text-sm text-slate-300 font-medium">Loading TubeBoost...</p>
+      </div>
+    );
+  }
 
   if (!user) {
     return <AuthScreen onAuthenticated={(u) => setUser(u)} />;
@@ -152,9 +174,18 @@ function TubeBoostApp() {
             onClick={() => setActiveTab('profile')}
             className="w-full p-2.5 rounded-2xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 flex items-center gap-3 text-left transition-colors"
           >
-            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-violet-600 to-rose-500 flex items-center justify-center font-display text-xs font-bold text-white shrink-0">
-              {initials}
-            </div>
+            {user.photoURL ? (
+              <img
+                src={user.photoURL}
+                alt={user.fullName}
+                referrerPolicy="no-referrer"
+                className="w-9 h-9 rounded-xl object-cover shrink-0"
+              />
+            ) : (
+              <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-violet-600 to-rose-500 flex items-center justify-center font-display text-xs font-bold text-white shrink-0">
+                {initials}
+              </div>
+            )}
             <div className="min-w-0">
               <p className="text-xs font-semibold text-white truncate">{user.fullName}</p>
               <p className="text-[11px] text-slate-400 truncate">@{user.username}</p>
@@ -198,9 +229,18 @@ function TubeBoostApp() {
                 : 'text-slate-300 hover:bg-white/10'
             }`}
           >
-            <span className="w-7 h-7 rounded-lg bg-gradient-to-br from-violet-600 to-rose-500 flex items-center justify-center text-[11px] font-bold text-white">
-              {initials}
-            </span>
+            {user.photoURL ? (
+              <img
+                src={user.photoURL}
+                alt={user.fullName}
+                referrerPolicy="no-referrer"
+                className="w-7 h-7 rounded-lg object-cover"
+              />
+            ) : (
+              <span className="w-7 h-7 rounded-lg bg-gradient-to-br from-violet-600 to-rose-500 flex items-center justify-center text-[11px] font-bold text-white">
+                {initials}
+              </span>
+            )}
           </button>
         </div>
       </header>
@@ -219,31 +259,31 @@ function TubeBoostApp() {
               {activeTab === 'seo' && (
                 <SeoGeneratorScreen
                   user={user}
-                  onHistorySaved={() => refreshHistory(user.id)}
+                  onHistorySaved={() => void refreshHistory(user.id)}
                 />
               )}
               {activeTab === 'media' && (
                 <MediaSeoScreen
                   user={user}
-                  onHistorySaved={() => refreshHistory(user.id)}
+                  onHistorySaved={() => void refreshHistory(user.id)}
                 />
               )}
               {activeTab === 'studio' && (
                 <CreatorStudioScreen
                   user={user}
-                  onHistorySaved={() => refreshHistory(user.id)}
+                  onHistorySaved={() => void refreshHistory(user.id)}
                 />
               )}
               {activeTab === 'chat' && (
                 <AiChatScreen
                   user={user}
-                  onHistorySaved={() => refreshHistory(user.id)}
+                  onHistorySaved={() => void refreshHistory(user.id)}
                 />
               )}
               {activeTab === 'audio' && (
                 <AudioGenerationScreen
                   user={user}
-                  onHistorySaved={() => refreshHistory(user.id)}
+                  onHistorySaved={() => void refreshHistory(user.id)}
                 />
               )}
               {activeTab === 'history' && (

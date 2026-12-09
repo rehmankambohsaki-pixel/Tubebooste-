@@ -1,58 +1,30 @@
+import {
+  createUserWithEmailAndPassword,
+  onAuthStateChanged,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  updateProfile,
+  type User as FirebaseUser,
+} from 'firebase/auth';
+import {
+  doc,
+  getDoc,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+} from 'firebase/firestore';
 import type { UserAccount } from '../types';
-
-const USERS_KEY = 'tubeboost_users_v1';
-const SESSION_KEY = 'tubeboost_session_v1';
-
-interface StoredUser extends UserAccount {
-  passwordHash: string;
-}
-
-async function hashPassword(password: string): Promise<string> {
-  try {
-    if (typeof crypto !== 'undefined' && crypto.subtle) {
-      const data = new TextEncoder().encode(`tb_salt_${password}`);
-      const digest = await crypto.subtle.digest('SHA-256', data);
-      return Array.from(new Uint8Array(digest))
-        .map((b) => b.toString(16).padStart(2, '0'))
-        .join('');
-    }
-  } catch {
-    // Fallback if subtle crypto is unavailable
-  }
-  let hash = 0;
-  const salted = `tb_salt_${password}`;
-  for (let i = 0; i < salted.length; i++) {
-    hash = (hash << 5) - hash + salted.charCodeAt(i);
-    hash |= 0;
-  }
-  return String(hash);
-}
-
-function loadUsers(): StoredUser[] {
-  try {
-    const raw = localStorage.getItem(USERS_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveUsers(users: StoredUser[]) {
-  localStorage.setItem(USERS_KEY, JSON.stringify(users));
-}
-
-function toPublicUser(u: StoredUser): UserAccount {
-  return {
-    id: u.id,
-    fullName: u.fullName,
-    email: u.email,
-    username: u.username,
-    defaultLanguage: u.defaultLanguage || 'English',
-    createdAt: u.createdAt,
-  };
-}
+import {
+  auth,
+  db,
+  FIREBASE_PROJECT_ID,
+  googleProvider,
+  handleFirestoreError,
+  OperationType,
+} from './firebase';
 
 export function suggestUsernameFromName(fullName: string): string {
   const cleaned = fullName
@@ -64,15 +36,159 @@ export function suggestUsernameFromName(fullName: string): string {
   return cleaned.slice(0, 20);
 }
 
-export function getCurrentUser(): UserAccount | null {
+function sanitizeUsername(raw: string | undefined, fallbackName: string): string {
+  const cleaned = (raw ?? '')
+    .trim()
+    .replace(/^@+/, '')
+    .replace(/[^a-zA-Z0-9_.-]/g, '')
+    .slice(0, 60);
+  if (cleaned) return cleaned;
+  return suggestUsernameFromName(fallbackName) || `creator_${Math.floor(1000 + Math.random() * 9000)}`;
+}
+
+function mapFirebaseAuthError(err: unknown): Error {
+  const code = (err as { code?: string })?.code ?? '';
+  const message = err instanceof Error ? err.message : String(err);
+
+  switch (code) {
+    case 'auth/popup-closed-by-user':
+      return new Error('Google sign-in window was closed before completing.');
+    case 'auth/popup-blocked':
+      return new Error('Popup was blocked by your browser. Please allow popups for this site and try again.');
+    case 'auth/cancelled-popup-request':
+      return new Error('Sign-in request was cancelled. Please try again.');
+    case 'auth/email-already-in-use':
+      return new Error('An account with this email already exists. Try logging in instead.');
+    case 'auth/invalid-email':
+      return new Error('Please enter a valid email address.');
+    case 'auth/weak-password':
+      return new Error('Password must be at least 6 characters.');
+    case 'auth/user-not-found':
+    case 'auth/wrong-password':
+    case 'auth/invalid-credential':
+      return new Error('Incorrect email or password. Please check your credentials or reset your password.');
+    case 'auth/too-many-requests':
+      return new Error('Too many attempts right now. Please wait a moment and try again.');
+    case 'auth/operation-not-allowed':
+      return new Error(
+        `Email/Password sign-in is not enabled yet in Firebase Console (Project: ${FIREBASE_PROJECT_ID} -> Authentication -> Sign-in method -> Email/Password). Meanwhile, you can sign in instantly with Google.`
+      );
+    case 'auth/network-request-failed':
+      return new Error('Network error while connecting to Firebase. Please check your internet connection.');
+    default:
+      return new Error(message || 'Authentication failed. Please try again.');
+  }
+}
+
+async function ensureUserProfile(
+  fbUser: FirebaseUser,
+  overrides?: { fullName?: string; username?: string; provider?: string }
+): Promise<UserAccount> {
+  const path = `users/${fbUser.uid}`;
+  const docRef = doc(db, 'users', fbUser.uid);
+
+  let existingSnap;
   try {
-    const userId = localStorage.getItem(SESSION_KEY);
-    if (!userId) return null;
-    const users = loadUsers();
-    const found = users.find((u) => u.id === userId);
-    return found ? toPublicUser(found) : null;
-  } catch {
-    return null;
+    existingSnap = await getDoc(docRef);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+
+  if (existingSnap && existingSnap.exists()) {
+    const data = existingSnap.data();
+    const createdAtMs =
+      typeof data.createdAt?.toMillis === 'function' ? data.createdAt.toMillis() : Date.now();
+    return {
+      id: fbUser.uid,
+      fullName: String(data.fullName || fbUser.displayName || 'Aman Kamboj').slice(0, 120),
+      email: String(data.email || fbUser.email || '').slice(0, 200),
+      username: String(data.username || sanitizeUsername(undefined, fbUser.displayName || 'creator')).slice(0, 60),
+      defaultLanguage: String(data.defaultLanguage || 'English').slice(0, 40),
+      photoURL: typeof data.photoURL === 'string' && data.photoURL ? data.photoURL : fbUser.photoURL ?? undefined,
+      provider: typeof data.provider === 'string' ? data.provider : fbUser.providerData?.[0]?.providerId,
+      emailVerified: fbUser.emailVerified,
+      createdAt: createdAtMs,
+    };
+  }
+
+  const fallbackName = (overrides?.fullName || fbUser.displayName || fbUser.email?.split('@')[0] || 'Creator')
+    .trim()
+    .slice(0, 120);
+  const email = (fbUser.email || `${fbUser.uid}@users.tubeboost.app`).trim().slice(0, 200);
+  const username = sanitizeUsername(overrides?.username, fallbackName);
+  const photoURL = (fbUser.photoURL || '').slice(0, 500);
+  const provider = (overrides?.provider || fbUser.providerData?.[0]?.providerId || 'password').slice(0, 40);
+
+  const profilePayload: Record<string, unknown> = {
+    uid: fbUser.uid,
+    fullName: fallbackName,
+    email,
+    username,
+    defaultLanguage: 'English',
+    provider,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  if (photoURL) {
+    profilePayload.photoURL = photoURL;
+  }
+
+  try {
+    await setDoc(docRef, profilePayload);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+
+  return {
+    id: fbUser.uid,
+    fullName: fallbackName,
+    email,
+    username,
+    defaultLanguage: 'English',
+    ...(photoURL ? { photoURL } : {}),
+    provider,
+    emailVerified: fbUser.emailVerified,
+    createdAt: Date.now(),
+  };
+}
+
+export function subscribeToAuthChanges(
+  callback: (state: { authReady: boolean; user: UserAccount | null }) => void
+): () => void {
+  return onAuthStateChanged(auth, async (fbUser) => {
+    if (!fbUser) {
+      callback({ authReady: true, user: null });
+      return;
+    }
+    try {
+      const profile = await ensureUserProfile(fbUser);
+      callback({ authReady: true, user: profile });
+    } catch (err) {
+      console.error('Failed to load user profile:', err);
+      callback({
+        authReady: true,
+        user: {
+          id: fbUser.uid,
+          fullName: fbUser.displayName || fbUser.email?.split('@')[0] || 'Creator',
+          email: fbUser.email || '',
+          username: sanitizeUsername(undefined, fbUser.displayName || 'creator'),
+          defaultLanguage: 'English',
+          photoURL: fbUser.photoURL ?? undefined,
+          emailVerified: fbUser.emailVerified,
+          createdAt: Date.now(),
+        },
+      });
+    }
+  });
+}
+
+export async function signInWithGoogle(): Promise<UserAccount> {
+  try {
+    const result = await signInWithPopup(auth, googleProvider);
+    return await ensureUserProfile(result.user, { provider: 'google.com' });
+  } catch (err) {
+    throw mapFirebaseAuthError(err);
   }
 }
 
@@ -84,8 +200,8 @@ export async function signUpUser(params: {
   username?: string;
   acceptedTerms: boolean;
 }): Promise<UserAccount> {
-  const fullName = params.fullName.trim();
-  const email = params.email.trim().toLowerCase();
+  const fullName = params.fullName.trim().slice(0, 120);
+  const email = params.email.trim().toLowerCase().slice(0, 200);
   const password = params.password;
   const confirmPassword = params.confirmPassword;
 
@@ -105,30 +221,21 @@ export async function signUpUser(params: {
     throw new Error('Please accept the Terms & Conditions to create your account.');
   }
 
-  const users = loadUsers();
-  if (users.some((u) => u.email === email)) {
-    throw new Error('An account with this email already exists. Try signing in instead.');
+  try {
+    const cred = await createUserWithEmailAndPassword(auth, email, password);
+    await updateProfile(cred.user, { displayName: fullName }).catch(() => undefined);
+    void sendEmailVerification(cred.user).catch(() => undefined);
+    return await ensureUserProfile(cred.user, {
+      fullName,
+      username: params.username,
+      provider: 'password',
+    });
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('{')) {
+      throw err;
+    }
+    throw mapFirebaseAuthError(err);
   }
-
-  const derivedHandle =
-    params.username?.trim().replace(/^@+/, '').replace(/[^a-zA-Z0-9_.-]/g, '') ||
-    suggestUsernameFromName(fullName) ||
-    `creator_${Math.floor(1000 + Math.random() * 9000)}`;
-
-  const newUser: StoredUser = {
-    id: `usr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-    fullName,
-    email,
-    username: derivedHandle,
-    defaultLanguage: 'English',
-    createdAt: Date.now(),
-    passwordHash: await hashPassword(password),
-  };
-
-  users.push(newUser);
-  saveUsers(users);
-  localStorage.setItem(SESSION_KEY, newUser.id);
-  return toPublicUser(newUser);
 }
 
 export async function loginUser(params: {
@@ -142,78 +249,78 @@ export async function loginUser(params: {
     throw new Error('Please enter both your email and password.');
   }
 
-  const users = loadUsers();
-  const found = users.find((u) => u.email === email);
-  if (!found) {
-    throw new Error('No account found with that email address.');
+  try {
+    const cred = await signInWithEmailAndPassword(auth, email, password);
+    return await ensureUserProfile(cred.user);
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('{')) {
+      throw err;
+    }
+    throw mapFirebaseAuthError(err);
   }
-
-  const hash = await hashPassword(password);
-  if (found.passwordHash !== hash) {
-    throw new Error('Incorrect password. Please try again or use Forgot password.');
-  }
-
-  localStorage.setItem(SESSION_KEY, found.id);
-  return toPublicUser(found);
 }
 
-export async function resetUserPassword(params: {
-  email: string;
-  newPassword: string;
-  confirmPassword: string;
-}): Promise<void> {
-  const email = params.email.trim().toLowerCase();
-  if (!email) {
-    throw new Error('Please enter your account email address.');
-  }
-  if (params.newPassword.length < 6) {
-    throw new Error('New password must be at least 6 characters.');
-  }
-  if (params.newPassword !== params.confirmPassword) {
-    throw new Error('New passwords do not match.');
+export async function sendPasswordReset(email: string): Promise<void> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    throw new Error('Please enter a valid account email address.');
   }
 
-  const users = loadUsers();
-  const idx = users.findIndex((u) => u.email === email);
-  if (idx === -1) {
-    throw new Error('No account found with that email address.');
+  try {
+    await sendPasswordResetEmail(auth, cleanEmail);
+  } catch (err) {
+    throw mapFirebaseAuthError(err);
   }
-
-  users[idx] = {
-    ...users[idx],
-    passwordHash: await hashPassword(params.newPassword),
-  };
-  saveUsers(users);
 }
 
-export function updateUserProfile(
+export async function updateUserProfile(
   userId: string,
   patch: Partial<Pick<UserAccount, 'fullName' | 'username' | 'defaultLanguage'>>
-): UserAccount {
-  const users = loadUsers();
-  const idx = users.findIndex((u) => u.id === userId);
-  if (idx === -1) {
+): Promise<UserAccount> {
+  const fbUser = auth.currentUser;
+  if (!fbUser || fbUser.uid !== userId) {
     throw new Error('Session expired. Please log in again.');
   }
 
-  const updated: StoredUser = {
-    ...users[idx],
-    ...(patch.fullName !== undefined ? { fullName: patch.fullName.trim() || users[idx].fullName } : {}),
-    ...(patch.username !== undefined
-      ? {
-          username:
-            patch.username.trim().replace(/^@+/, '').replace(/[^a-zA-Z0-9_.-]/g, '') ||
-            users[idx].username,
-        }
-      : {}),
-    ...(patch.defaultLanguage !== undefined ? { defaultLanguage: patch.defaultLanguage } : {}),
-  };
+  const path = `users/${userId}`;
+  const docRef = doc(db, 'users', userId);
+  const current = await ensureUserProfile(fbUser);
 
-  users[idx] = updated;
-  saveUsers(users);
-  return toPublicUser(updated);
+  const nextFullName =
+    patch.fullName !== undefined
+      ? (patch.fullName.trim() || current.fullName).slice(0, 120)
+      : current.fullName;
+  const nextUsername =
+    patch.username !== undefined
+      ? sanitizeUsername(patch.username, nextFullName)
+      : current.username;
+  const nextLang =
+    patch.defaultLanguage !== undefined
+      ? (patch.defaultLanguage.trim() || 'English').slice(0, 40)
+      : current.defaultLanguage;
+
+  try {
+    await updateDoc(docRef, {
+      fullName: nextFullName,
+      username: nextUsername,
+      defaultLanguage: nextLang,
+      updatedAt: serverTimestamp(),
+    });
+    if (patch.fullName !== undefined && fbUser.displayName !== nextFullName) {
+      await updateProfile(fbUser, { displayName: nextFullName }).catch(() => undefined);
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+
+  return {
+    ...current,
+    fullName: nextFullName,
+    username: nextUsername,
+    defaultLanguage: nextLang,
+  };
 }
 
-export function logoutUser() {
-  localStorage.removeItem(SESSION_KEY);
+export async function logoutUser(): Promise<void> {
+  await signOut(auth);
 }

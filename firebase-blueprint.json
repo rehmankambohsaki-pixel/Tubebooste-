@@ -1,0 +1,163 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private creator account profile and default AI language preferences.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fullName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "username": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "defaultLanguage": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "provider": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "fullName",
+        "email",
+        "username",
+        "defaultLanguage",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "HistoryEntry": {
+      "title": "HistoryEntry",
+      "description": "Saved SEO pack, media analysis, trend brief, script, AI chat session, audio metadata, or transcript.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "type": {
+          "type": "string",
+          "enum": ["seo", "media", "studio", "chat", "audio", "transcript"]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "subtitle": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "language": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAtMs": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "seo": {
+          "type": "object"
+        },
+        "sources": {
+          "type": "array"
+        },
+        "studioMarkdown": {
+          "type": "string",
+          "maxLength": 80000
+        },
+        "chatMessages": {
+          "type": "array"
+        },
+        "audioMimeType": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "audioVoice": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "audioText": {
+          "type": "string",
+          "maxLength": 25000
+        },
+        "transcriptText": {
+          "type": "string",
+          "maxLength": 80000
+        }
+      },
+      "required": [
+        "id",
+        "userId",
+        "type",
+        "title",
+        "subtitle",
+        "createdAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Owner-only creator account profiles containing PII (email)."
+    },
+    "/users/{userId}/history/{itemId}": {
+      "schema": {
+        "$ref": "#/entities/HistoryEntry"
+      },
+      "description": "Owner-only subcollection of saved AI creator generations."
+    }
+  }
+}

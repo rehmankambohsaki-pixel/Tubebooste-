@@ -1,0 +1,183 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid',
+          'fullName',
+          'email',
+          'username',
+          'defaultLanguage',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'fullName',
+          'email',
+          'username',
+          'defaultLanguage',
+          'photoURL',
+          'provider',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string && data.uid == request.auth.uid && isValidId(data.uid)
+        && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.username is string && data.username.size() >= 1 && data.username.size() <= 60
+        && data.defaultLanguage is string && data.defaultLanguage.size() >= 2 && data.defaultLanguage.size() <= 40
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && (!('provider' in data) || (data.provider is string && data.provider.size() <= 40))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidHistoryEntry(data) {
+      return data.keys().hasAll([
+          'id',
+          'userId',
+          'type',
+          'title',
+          'subtitle',
+          'createdAtMs',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'userId',
+          'type',
+          'title',
+          'subtitle',
+          'language',
+          'createdAtMs',
+          'createdAt',
+          'updatedAt',
+          'seo',
+          'sources',
+          'studioMarkdown',
+          'chatMessages',
+          'audioMimeType',
+          'audioVoice',
+          'audioText',
+          'transcriptText'
+        ])
+        && isValidId(data.id)
+        && data.userId is string && data.userId == request.auth.uid && isValidId(data.userId)
+        && data.type in ['seo', 'media', 'studio', 'chat', 'audio', 'transcript']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 240
+        && data.subtitle is string && data.subtitle.size() <= 300
+        && data.createdAtMs is number && data.createdAtMs > 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (!('language' in data) || (data.language is string && data.language.size() <= 40))
+        && (!('seo' in data) || (data.seo is map && data.seo.keys().hasOnly(['titles', 'description', 'hashtags', 'keywords', 'rawText'])))
+        && (!('sources' in data) || (data.sources is list && data.sources.size() <= 25 && (data.sources.size() == 0 || data.sources[0] is map)))
+        && (!('studioMarkdown' in data) || (data.studioMarkdown is string && data.studioMarkdown.size() <= 80000))
+        && (!('chatMessages' in data) || (data.chatMessages is list && data.chatMessages.size() <= 150 && (data.chatMessages.size() == 0 || data.chatMessages[0] is map)))
+        && (!('audioMimeType' in data) || (data.audioMimeType is string && data.audioMimeType.size() <= 60))
+        && (!('audioVoice' in data) || (data.audioVoice is string && data.audioVoice.size() <= 80))
+        && (!('audioText' in data) || (data.audioText is string && data.audioText.size() <= 25000))
+        && (!('transcriptText' in data) || (data.transcriptText is string && data.transcriptText.size() <= 80000));
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'fullName',
+          'email',
+          'username',
+          'defaultLanguage',
+          'photoURL',
+          'provider',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && isOwner(userId);
+
+      match /history/{itemId} {
+        allow get: if isValidId(userId)
+          && isValidId(itemId)
+          && isOwner(userId)
+          && get(/databases/$(database)/documents/users/$(userId)).data.uid == request.auth.uid;
+        allow list: if isValidId(userId)
+          && isOwner(userId)
+          && resource.data.userId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(itemId)
+          && isOwner(userId)
+          && isValidHistoryEntry(incoming())
+          && incoming().id == itemId
+          && incoming().userId == userId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && get(/databases/$(database)/documents/users/$(userId)).data.uid == request.auth.uid;
+        allow update: if isValidId(userId)
+          && isValidId(itemId)
+          && isOwner(userId)
+          && isValidHistoryEntry(incoming())
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && get(/databases/$(database)/documents/users/$(userId)).data.uid == request.auth.uid
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title',
+            'subtitle',
+            'language',
+            'updatedAt',
+            'seo',
+            'sources',
+            'studioMarkdown',
+            'chatMessages',
+            'audioMimeType',
+            'audioVoice',
+            'audioText',
+            'transcriptText'
+          ]);
+        allow delete: if isValidId(userId)
+          && isValidId(itemId)
+          && isOwner(userId)
+          && get(/databases/$(database)/documents/users/$(userId)).data.uid == request.auth.uid;
+      }
+    }
+  }
+}

@@ -8,7 +8,7 @@ import { PWAInstallButton } from '../PWAInstallButton';
 interface ProfileScreenProps {
   user: UserAccount;
   onUserUpdated: (updated: UserAccount) => void;
-  onLogout: () => void;
+  onLogout: () => Promise<void> | void;
 }
 
 export const ProfileScreen: React.FC<ProfileScreenProps> = ({
@@ -19,25 +19,37 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
   const [fullName, setFullName] = useState(user.fullName);
   const [username, setUsername] = useState(user.username);
   const [defaultLanguage, setDefaultLanguage] = useState(user.defaultLanguage || 'English');
+  const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [legalDoc, setLegalDoc] = useState<'terms' | 'privacy' | null>(null);
 
-  const initials = user.fullName
-    .split(/\s+/)
-    .slice(0, 2)
-    .map((p) => p[0]?.toUpperCase() ?? '')
-    .join('') || 'TB';
+  const initials =
+    user.fullName
+      .split(/\s+/)
+      .slice(0, 2)
+      .map((p) => p[0]?.toUpperCase() ?? '')
+      .join('') || 'TB';
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    const updated = updateUserProfile(user.id, {
-      fullName,
-      username,
-      defaultLanguage,
-    });
-    onUserUpdated(updated);
-    setSavedNotice(true);
-    setTimeout(() => setSavedNotice(false), 2000);
+    setSaving(true);
+    setError(null);
+    setSavedNotice(false);
+    try {
+      const updated = await updateUserProfile(user.id, {
+        fullName,
+        username,
+        defaultLanguage,
+      });
+      onUserUpdated(updated);
+      setSavedNotice(true);
+      setTimeout(() => setSavedNotice(false), 2200);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save profile changes.');
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -47,27 +59,39 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
           Profile &amp; Settings
         </h1>
         <p className="text-sm text-slate-300 mt-1">
-          Manage your creator identity, default output language, app installation, and legal terms.
+          Manage your creator identity, default AI language, cloud sync status, and legal terms.
         </p>
       </div>
 
       {/* Account Summary Card */}
       <div className="glass-panel rounded-3xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div className="flex items-center gap-4">
-          <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-violet-600 to-rose-500 flex items-center justify-center font-display text-lg font-bold text-white shadow-lg shrink-0">
-            {initials}
-          </div>
+          {user.photoURL ? (
+            <img
+              src={user.photoURL}
+              alt={user.fullName}
+              referrerPolicy="no-referrer"
+              className="w-14 h-14 rounded-2xl object-cover border border-white/15 shadow-lg shrink-0"
+            />
+          ) : (
+            <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-violet-600 to-rose-500 flex items-center justify-center font-display text-lg font-bold text-white shadow-lg shrink-0">
+              {initials}
+            </div>
+          )}
           <div>
             <h2 className="text-lg font-semibold text-white">{user.fullName}</h2>
             <p className="text-xs text-slate-300">
               @{user.username} <span aria-hidden="true">·</span> {user.email}
+            </p>
+            <p className="text-[11px] text-slate-400 mt-1">
+              {user.emailVerified ? 'Verified Firebase account' : 'Email verification sent — check inbox'}
             </p>
           </div>
         </div>
 
         <button
           type="button"
-          onClick={onLogout}
+          onClick={() => void onLogout()}
           className="min-h-[42px] px-4 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/35 text-rose-200 text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors shrink-0"
         >
           <LogOut className="w-4 h-4" />
@@ -82,6 +106,12 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
           <span>Creator Preferences</span>
         </div>
 
+        {error && (
+          <div role="alert" className="rounded-xl bg-rose-500/15 border border-rose-400/35 px-4 py-3 text-xs text-rose-200">
+            {error}
+          </div>
+        )}
+
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
             <label htmlFor="profile-name" className="block text-xs font-medium text-slate-300 mb-1.5">
@@ -91,6 +121,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
               id="profile-name"
               type="text"
               required
+              maxLength={120}
               value={fullName}
               onChange={(e) => setFullName(e.target.value)}
               className="glass-input w-full min-h-[44px] rounded-xl px-3.5 text-sm text-white"
@@ -106,6 +137,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
               <input
                 id="profile-username"
                 type="text"
+                maxLength={60}
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 className="glass-input w-full min-h-[44px] rounded-xl pl-8 pr-3.5 text-sm text-white"
@@ -137,14 +169,15 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
           {savedNotice && (
             <span className="inline-flex items-center gap-1.5 text-xs text-emerald-300">
               <Check className="w-4 h-4" />
-              Settings saved
+              Saved to Firebase
             </span>
           )}
           <button
             type="submit"
-            className="min-h-[44px] px-6 py-2.5 rounded-xl bg-gradient-to-r from-violet-600 to-rose-500 hover:brightness-110 text-white text-sm font-semibold transition-all"
+            disabled={saving}
+            className="min-h-[44px] px-6 py-2.5 rounded-xl bg-gradient-to-r from-violet-600 to-rose-500 hover:brightness-110 text-white text-sm font-semibold transition-all disabled:opacity-50"
           >
-            Save Preferences
+            {saving ? 'Saving...' : 'Save Preferences'}
           </button>
         </div>
       </form>
@@ -168,7 +201,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
             <span>Legal &amp; Privacy</span>
           </div>
           <p className="text-xs text-slate-400 leading-relaxed">
-            Review how TubeBoost handles your local workspace storage and AI processing requests.
+            Review how TubeBoost handles your Firebase cloud account storage and AI processing requests.
           </p>
           <div className="flex flex-wrap gap-2.5 pt-1">
             <button

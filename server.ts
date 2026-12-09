@@ -1,15 +1,20 @@
 import 'dotenv/config';
+import type { LiveServerMessage } from '@google/genai';
 import express, { type Request, type Response } from 'express';
 import fs from 'fs';
 import { createServer } from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { WebSocket, WebSocketServer } from 'ws';
 import {
+  cosineSimilarity,
   extractGroundingSources,
   extractUrls,
   getAi,
+  getLiveAi,
   getTtsAi,
   mapChatHistory,
+  Modality,
   parseGeminiError,
   SEO_OUTPUT_INSTRUCTIONS,
   ThinkingLevel,
@@ -303,20 +308,24 @@ Format clearly in Markdown:
 });
 
 app.post('/api/gemini/chat', async (req: Request, res: Response) => {
-  const { history, message, language, useSearch } = req.body as {
+  const { history, message, language, useSearch, userName, attachment } = req.body as {
     history?: Array<{ role: 'user' | 'model'; text: string }>;
     message?: string;
     language?: string;
     useSearch?: boolean;
+    userName?: string;
+    attachment?: { base64Data?: string; mimeType?: string };
   };
 
   const cleanMessage = (message ?? '').trim();
-  if (!cleanMessage) {
+  const hasAttachment = Boolean(attachment?.base64Data && attachment?.mimeType);
+  if (!cleanMessage && !hasAttachment) {
     res.status(400).json({ error: 'Message cannot be empty.' });
     return;
   }
 
   const preferredLang = (language ?? 'English').trim() || 'English';
+  const safeUserName = (userName ?? 'Aman Kamboj').replace(/[\r\n]/g, ' ').trim().slice(0, 60) || 'Aman Kamboj';
   initSse(res);
 
   try {
@@ -327,13 +336,26 @@ app.post('/api/gemini/chat', async (req: Request, res: Response) => {
       config: {
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         ...(useSearch ? { tools: [{ googleSearch: {} }] } : {}),
-        systemInstruction: `You are TubeBoost AI, an expert YouTube growth strategist, SEO specialist, scriptwriter, and creative assistant.
-You specialize in YouTube CTR optimization, retention hooks, title/thumbnail psychology, Shorts strategy, and content ideation, while also helping clearly with any general question the creator asks.
-Respond cleanly using Markdown when helpful (headings, bullet lists, bold key terms). Unless the user writes in another language, default to ${preferredLang}.`,
+        systemInstruction: `You are TubeBoost Gemini Assistant — a fast, friendly, conversational AI assistant tailored for ${safeUserName}.
+You help with YouTube growth, viral hooks, thumbnail/title critique, SEO, coding, writing, study, and everyday tasks — just like the Gemini mobile app.
+Keep answers sharp, clear, structured in Markdown when helpful, and respond in ${preferredLang} by default (or match the language ${safeUserName} writes in).`,
       },
     });
 
-    const stream = await withSingleRetry(() => chat.sendMessageStream({ message: cleanMessage }));
+    const userContent =
+      hasAttachment && attachment?.base64Data && attachment?.mimeType
+        ? [
+            {
+              inlineData: {
+                mimeType: attachment.mimeType,
+                data: attachment.base64Data,
+              },
+            },
+            { text: cleanMessage || 'Analyze this image/media and help me improve it.' },
+          ]
+        : cleanMessage;
+
+    const stream = await withSingleRetry(() => chat.sendMessageStream({ message: userContent }));
     const sources: GroundingSource[] = [];
     const seen = new Set<string>();
 
@@ -561,9 +583,256 @@ app.post('/api/gemini/tts', async (req: Request, res: Response) => {
   }
 });
 
+app.post('/api/gemini/semantic-search', async (req: Request, res: Response) => {
+  const { query, candidates } = req.body as {
+    query?: string;
+    candidates?: Array<{ id?: string; text?: string }>;
+  };
+
+  const cleanQuery = (query ?? '').trim().slice(0, 400);
+  if (!cleanQuery) {
+    res.status(400).json({ error: 'Search query cannot be empty.' });
+    return;
+  }
+
+  const validCandidates = Array.isArray(candidates)
+    ? candidates
+        .filter((c) => c?.id && c?.text)
+        .slice(0, 60)
+        .map((c) => ({
+          id: String(c.id).slice(0, 128),
+          text: String(c.text).slice(0, 600),
+        }))
+    : [];
+
+  if (validCandidates.length === 0) {
+    res.json({ rankedIds: [] });
+    return;
+  }
+
+  try {
+    const ai = getAi();
+    const response = await withSingleRetry(() =>
+      ai.models.embedContent({
+        model: 'gemini-embedding-2',
+        contents: [cleanQuery, ...validCandidates.map((c) => c.text)],
+      })
+    );
+
+    const embeddings = response.embeddings ?? [];
+    const queryVec = embeddings[0]?.values ?? [];
+    if (queryVec.length === 0) {
+      res.json({ rankedIds: validCandidates.map((c) => ({ id: c.id, score: 0 })) });
+      return;
+    }
+
+    const ranked = validCandidates
+      .map((c, idx) => ({
+        id: c.id,
+        score: cosineSimilarity(queryVec, embeddings[idx + 1]?.values ?? []),
+      }))
+      .sort((a, b) => b.score - a.score);
+
+    res.json({ rankedIds: ranked });
+  } catch (err) {
+    const parsed = parseGeminiError(err);
+    res.status(parsed.status).json({ error: parsed.message });
+  }
+});
+
+const VALID_LIVE_VOICES = new Set(['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']);
+
+function attachLiveWebSocketServer(httpServer: ReturnType<typeof createServer>) {
+  const liveWss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
+
+  httpServer.on('upgrade', (req, socket, head) => {
+    try {
+      const parsedUrl = new URL(req.url ?? '/', 'http://localhost');
+      if (parsedUrl.pathname === '/ws/live') {
+        liveWss.handleUpgrade(req, socket, head, (ws) => {
+          liveWss.emit('connection', ws, req);
+        });
+      }
+    } catch {
+      socket.destroy();
+    }
+  });
+
+  liveWss.on('connection', async (clientWs, req) => {
+    const url = new URL(req.url ?? '/ws/live', 'http://localhost');
+    const modeParam = url.searchParams.get('mode') || 'voice';
+    const mode = ['voice', 'transcribe', 'translate'].includes(modeParam) ? modeParam : 'voice';
+    const rawVoice = url.searchParams.get('voice') || 'Zephyr';
+    const voiceName = VALID_LIVE_VOICES.has(rawVoice) ? rawVoice : 'Zephyr';
+    const rawTargetLang = url.searchParams.get('target') || 'es';
+    const targetLanguageCode = /^[a-z]{2,3}(-[A-Z]{2})?$/.test(rawTargetLang) ? rawTargetLang : 'es';
+    const rawUserName = (url.searchParams.get('name') || 'Aman Kamboj')
+      .replace(/[\r\n]/g, ' ')
+      .trim()
+      .slice(0, 60) || 'Aman Kamboj';
+
+    let session: Awaited<ReturnType<ReturnType<typeof getLiveAi>['live']['connect']>> | null = null;
+    let closed = false;
+
+    const safeSend = (payload: Record<string, unknown>) => {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(JSON.stringify(payload));
+      }
+    };
+
+    try {
+      const liveAi = getLiveAi();
+
+      const model =
+        mode === 'transcribe'
+          ? 'gemini-3.5-transcribe-live'
+          : mode === 'translate'
+            ? 'gemini-4-live-translate'
+            : 'gemini-4-live';
+
+      const config =
+        mode === 'transcribe'
+          ? {
+              responseModalities: [Modality.TEXT],
+              inputAudioTranscription: {
+                languageCodes: [],
+              },
+            }
+          : mode === 'translate'
+            ? {
+                responseModalities: [Modality.AUDIO],
+                inputAudioTranscription: {},
+                outputAudioTranscription: {},
+                translationConfig: {
+                  targetLanguageCode,
+                  echoTargetLanguage: false,
+                },
+                ...(rawVoice !== 'mirror'
+                  ? {
+                      speechConfig: {
+                        voiceConfig: { prebuiltVoiceConfig: { voiceName } },
+                      },
+                    }
+                  : {}),
+              }
+            : {
+                responseModalities: [Modality.AUDIO],
+                thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+                inputAudioTranscription: {},
+                outputAudioTranscription: {},
+                speechConfig: {
+                  voiceConfig: { prebuiltVoiceConfig: { voiceName } },
+                },
+                systemInstruction: `You are Gemini Voice Assistant inside TubeBoost, speaking directly with ${rawUserName}.
+Be warm, fast, concise, and natural in spoken conversation — just like talking on the Gemini mobile app.
+Default to English unless ${rawUserName} speaks in another language. Help with YouTube growth, SEO, content ideas, scripting, or any topic they bring up.`,
+              };
+
+      session = await liveAi.live.connect({
+        model,
+        config,
+        callbacks: {
+          onopen: () => {
+            if (!closed) {
+              safeSend({ ready: true, mode });
+            }
+          },
+          onmessage: (message: LiveServerMessage) => {
+            if (closed) return;
+            const content = message.serverContent;
+
+            if (content?.interimInputTranscription?.text) {
+              safeSend({ interimTranscript: content.interimInputTranscription.text });
+            }
+            if (content?.inputTranscription?.text) {
+              safeSend({ inputTranscript: content.inputTranscription.text });
+            }
+            if (content?.outputTranscription?.text) {
+              safeSend({ outputTranscript: content.outputTranscription.text });
+            }
+
+            for (const part of content?.modelTurn?.parts ?? []) {
+              if (part.inlineData?.data) {
+                safeSend({ audio: part.inlineData.data });
+              }
+              if (part.text) {
+                safeSend({ text: part.text });
+              }
+            }
+
+            if (content?.interrupted) {
+              safeSend({ interrupted: true });
+            }
+            if (content?.turnComplete) {
+              safeSend({ turnComplete: true });
+            }
+          },
+          onerror: (err: unknown) => {
+            if (closed) return;
+            const parsed = parseGeminiError(err);
+            safeSend({ error: parsed.message });
+          },
+          onclose: () => {
+            if (!closed) {
+              safeSend({ closed: true });
+            }
+          },
+        },
+      });
+    } catch (err) {
+      const parsed = parseGeminiError(err);
+      safeSend({ error: parsed.message });
+      clientWs.close();
+      return;
+    }
+
+    clientWs.on('message', (raw) => {
+      if (closed || !session) return;
+      try {
+        const payload = JSON.parse(raw.toString()) as {
+          audio?: string;
+          video?: string;
+          text?: string;
+        };
+
+        if (typeof payload.audio === 'string' && payload.audio.length > 0) {
+          session.sendRealtimeInput({
+            audio: { data: payload.audio, mimeType: 'audio/pcm;rate=16000' },
+          });
+        }
+
+        if (mode === 'voice' && typeof payload.video === 'string' && payload.video.length > 0) {
+          session.sendRealtimeInput({
+            video: { data: payload.video, mimeType: 'image/jpeg' },
+          });
+        }
+
+        if (mode === 'voice' && typeof payload.text === 'string' && payload.text.trim().length > 0) {
+          session.sendClientContent({
+            turns: [{ role: 'user', parts: [{ text: payload.text.trim().slice(0, 4000) }] }],
+            turnComplete: true,
+          });
+        }
+      } catch {
+        // Ignore malformed client frames
+      }
+    });
+
+    clientWs.on('close', () => {
+      closed = true;
+      try {
+        session?.close();
+      } catch {
+        // Ignore close errors
+      }
+    });
+  });
+}
+
 async function startServer() {
   const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(path.join(__dirname, 'dist'));
   const httpServer = createServer(app);
+  attachLiveWebSocketServer(httpServer);
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');

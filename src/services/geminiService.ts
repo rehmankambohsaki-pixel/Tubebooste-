@@ -228,6 +228,8 @@ export async function streamChatReply(params: {
   message: string;
   language: string;
   useSearch?: boolean;
+  userName?: string;
+  attachment?: { base64Data: string; mimeType: string };
   onChunk: (accumulated: string) => void;
   signal?: AbortSignal;
 }): Promise<{ text: string; sources: GroundingSource[] }> {
@@ -238,6 +240,8 @@ export async function streamChatReply(params: {
       message: params.message,
       language: params.language,
       useSearch: params.useSearch,
+      userName: params.userName,
+      attachment: params.attachment,
     },
     params.onChunk,
     params.signal
@@ -292,4 +296,11 @@ export async function generateSpeechAudio(params: {
   speakerTwoVoice?: string;
 }): Promise<{ audioBase64: string; mimeType: string }> {
   return await postJsonWithRetry('/api/gemini/tts', params);
+}
+
+export async function semanticSearchHistory(params: {
+  query: string;
+  candidates: Array<{ id: string; text: string }>;
+}): Promise<{ rankedIds: Array<{ id: string; score: number }> }> {
+  return await postJsonWithRetry('/api/gemini/semantic-search', params);
 }

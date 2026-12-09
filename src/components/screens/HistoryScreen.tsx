@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { semanticSearchHistory } from '../../services/geminiService';
 import type { HistoryItem, HistoryType } from '../../types';
 import { CopyButton } from '../CopyButton';
 import { SeoResultsView } from '../SeoResultsView';
@@ -41,7 +42,7 @@ const TYPE_META: Record<HistoryType, { label: string; Icon: React.ComponentType<
   seo: { label: 'SEO Pack', Icon: Sparkles },
   media: { label: 'Media SEO', Icon: FileVideo },
   studio: { label: 'Trends & Script', Icon: TrendingUp },
-  chat: { label: 'AI Chat', Icon: MessageSquare },
+  chat: { label: 'Gemini Chat', Icon: MessageSquare },
   audio: { label: 'Audio', Icon: Volume2 },
   transcript: { label: 'Transcript', Icon: Mic },
   image: { label: 'Saved Visual', Icon: Sparkles },
@@ -79,13 +80,27 @@ function getCopyTextForItem(item: HistoryItem): string {
   }
   if (item.chatMessages) {
     return item.chatMessages
-      .map((m) => `${m.role === 'user' ? 'You' : 'TubeBoost AI'}:\n${m.text}`)
+      .map((m) => `${m.role === 'user' ? 'You' : 'Gemini'}:\n${m.text}`)
       .join('\n\n---\n\n');
   }
   if (item.audioText) {
     return item.audioText;
   }
   return item.title;
+}
+
+function getSearchableSummary(item: HistoryItem): string {
+  return [
+    item.title,
+    item.subtitle,
+    item.seo?.description?.slice(0, 220),
+    item.studioMarkdown?.slice(0, 220),
+    item.transcriptText?.slice(0, 220),
+    item.audioText?.slice(0, 220),
+  ]
+    .filter(Boolean)
+    .join(' — ')
+    .slice(0, 600);
 }
 
 export const HistoryScreen: React.FC<HistoryScreenProps> = ({
@@ -99,19 +114,62 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({
   const [selectedItem, setSelectedItem] = useState<HistoryItem | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
 
+  const [semanticRanking, setSemanticRanking] = useState<Record<string, number> | null>(null);
+  const [semanticSearching, setSemanticSearching] = useState(false);
+  const [semanticError, setSemanticError] = useState<string | null>(null);
+
+  const runSmartSearch = async () => {
+    const q = search.trim();
+    if (!q || items.length === 0) {
+      setSemanticRanking(null);
+      return;
+    }
+
+    setSemanticSearching(true);
+    setSemanticError(null);
+    try {
+      const candidates = items
+        .filter((i) => i.type !== 'image' && (filter === 'all' || i.type === filter))
+        .slice(0, 60)
+        .map((i) => ({ id: i.id, text: getSearchableSummary(i) }));
+
+      const res = await semanticSearchHistory({ query: q, candidates });
+      const scores: Record<string, number> = {};
+      for (const r of res.rankedIds) {
+        scores[r.id] = r.score;
+      }
+      setSemanticRanking(scores);
+    } catch (err) {
+      setSemanticError(err instanceof Error ? err.message : 'Smart search failed.');
+    } finally {
+      setSemanticSearching(false);
+    }
+  };
+
   const filteredItems = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return items.filter((item) => {
+    const base = items.filter((item) => {
       if (item.type === 'image') return false;
       if (filter !== 'all' && item.type !== filter) return false;
-      if (!q) return true;
-      return (
+      return true;
+    });
+
+    if (semanticRanking && search.trim()) {
+      return [...base]
+        .filter((item) => (semanticRanking[item.id] ?? 0) >= 0.25)
+        .sort((a, b) => (semanticRanking[b.id] ?? 0) - (semanticRanking[a.id] ?? 0));
+    }
+
+    const q = search.trim().toLowerCase();
+    if (!q) return base;
+
+    return base.filter(
+      (item) =>
         item.title.toLowerCase().includes(q) ||
         item.subtitle.toLowerCase().includes(q) ||
-        (item.language ?? '').toLowerCase().includes(q)
-      );
-    });
-  }, [items, filter, search]);
+        (item.language ?? '').toLowerCase().includes(q) ||
+        getCopyTextForItem(item).toLowerCase().includes(q)
+    );
+  }, [items, filter, search, semanticRanking]);
 
   return (
     <div className="space-y-6">
@@ -121,7 +179,7 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({
             History Dashboard
           </h1>
           <p className="text-sm text-slate-300 mt-1">
-            Every SEO pack, media analysis, trend brief, script, chat, voiceover, and transcript saved to your account.
+            Cloud-synced SEO packs, media analyses, scripts, Gemini chats, voiceovers, and transcripts.
           </p>
         </div>
 
@@ -169,7 +227,10 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({
             <button
               key={opt.id}
               type="button"
-              onClick={() => setFilter(opt.id)}
+              onClick={() => {
+                setFilter(opt.id);
+                setSemanticRanking(null);
+              }}
               className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-medium transition-colors whitespace-nowrap ${
                 filter === opt.id
                   ? 'bg-gradient-to-r from-violet-600 to-rose-500 text-white'
@@ -181,17 +242,44 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({
           ))}
         </div>
 
-        <div className="relative w-full lg:w-72">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-          <input
-            type="search"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search saved creations..."
-            className="glass-input w-full min-h-[40px] rounded-xl pl-10 pr-3.5 text-xs text-white placeholder:text-slate-500"
-          />
+        <div className="flex items-center gap-2 w-full lg:w-auto">
+          <div className="relative flex-1 lg:w-64">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+            <input
+              type="search"
+              value={search}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                if (!e.target.value.trim()) setSemanticRanking(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && search.trim()) {
+                  void runSmartSearch();
+                }
+              }}
+              placeholder="Search or describe by meaning..."
+              className="glass-input w-full min-h-[40px] rounded-xl pl-10 pr-3.5 text-xs text-white placeholder:text-slate-500"
+            />
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void runSmartSearch()}
+            disabled={!search.trim() || semanticSearching || items.length === 0}
+            title="Rank history by meaning using Gemini Embeddings"
+            className="min-h-[40px] px-3.5 rounded-xl bg-violet-600/25 hover:bg-violet-600/40 border border-violet-400/40 text-xs font-medium text-violet-100 inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-40 transition-colors"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-sky-300" />
+            <span>{semanticSearching ? 'Matching...' : 'AI Match'}</span>
+          </button>
         </div>
       </div>
+
+      {semanticError && (
+        <div role="alert" className="rounded-xl bg-rose-500/15 border border-rose-400/35 px-4 py-2.5 text-xs text-rose-200">
+          {semanticError}
+        </div>
+      )}
 
       {/* Content List */}
       {loading ? (
@@ -216,8 +304,8 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({
           </h2>
           <p className="text-sm text-slate-400 max-w-md mx-auto">
             {items.length === 0
-              ? 'Generate SEO titles, analyze media, research trends, write scripts, chat with AI, or synthesize audio—everything appears here automatically.'
-              : 'Try adjusting your type filter or search query.'}
+              ? 'Generate SEO titles, analyze media, research trends, write scripts, talk with Gemini, or synthesize audio—everything syncs here automatically.'
+              : 'Try adjusting your filter or search query.'}
           </p>
         </div>
       ) : (
@@ -362,7 +450,7 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({
                       }`}
                     >
                       <p className="text-[11px] font-medium text-slate-400 mb-1.5">
-                        {msg.role === 'user' ? 'You' : 'TubeBoost AI'}
+                        {msg.role === 'user' ? 'You' : 'Gemini'}
                       </p>
                       <div className="markdown-body">
                         <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.text}</ReactMarkdown>
@@ -372,26 +460,34 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({
                 </div>
               )}
 
-              {selectedItem.audioBase64 && (
+              {selectedItem.type === 'audio' && (
                 <div className="space-y-4">
-                  <audio
-                    controls
-                    src={`data:${selectedItem.audioMimeType || 'audio/wav'};base64,${selectedItem.audioBase64}`}
-                    className="w-full"
-                  />
+                  {selectedItem.audioBase64 ? (
+                    <>
+                      <audio
+                        controls
+                        src={`data:${selectedItem.audioMimeType || 'audio/wav'};base64,${selectedItem.audioBase64}`}
+                        className="w-full"
+                      />
+                      <a
+                        href={`data:${selectedItem.audioMimeType || 'audio/wav'};base64,${selectedItem.audioBase64}`}
+                        download={`tubeboost-${selectedItem.id}.wav`}
+                        className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold"
+                      >
+                        <Download className="w-4 h-4" />
+                        <span>Download WAV</span>
+                      </a>
+                    </>
+                  ) : (
+                    <p className="text-xs text-slate-400">
+                      Audio WAV waveform is cached only on the device where it was generated. Script text is synced below.
+                    </p>
+                  )}
                   {selectedItem.audioText && (
                     <div className="glass-panel-subtle rounded-2xl p-4 text-sm text-slate-200 whitespace-pre-wrap">
                       {selectedItem.audioText}
                     </div>
                   )}
-                  <a
-                    href={`data:${selectedItem.audioMimeType || 'audio/wav'};base64,${selectedItem.audioBase64}`}
-                    download={`tubeboost-${selectedItem.id}.wav`}
-                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold"
-                  >
-                    <Download className="w-4 h-4" />
-                    <span>Download WAV</span>
-                  </a>
                 </div>
               )}
             </div>

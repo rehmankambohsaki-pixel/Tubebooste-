@@ -6,6 +6,9 @@ export interface UserAccount {
   email: string;
   username: string;
   defaultLanguage: string;
+  photoURL?: string;
+  provider?: string;
+  emailVerified?: boolean;
   createdAt: number;
 }
 

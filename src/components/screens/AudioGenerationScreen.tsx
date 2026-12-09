@@ -1,18 +1,22 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AudioWaveform,
   Download,
   FileAudio,
   Globe,
+  Languages,
   Mic,
   Pause,
   Play,
   RotateCcw,
+  Square,
   Upload,
   Users,
   Volume2,
 } from 'lucide-react';
 import { generateSpeechAudio, transcribeAudioFile } from '../../services/geminiService';
 import { saveHistoryItem } from '../../services/historyService';
+import { buildLiveWsUrl, Pcm24kPlayer, startMicPcmStream } from '../../services/liveAudio';
 import { SUPPORTED_LANGUAGES, TTS_VOICES, type UserAccount } from '../../types';
 import { CopyButton } from '../CopyButton';
 
@@ -21,7 +25,7 @@ interface AudioGenerationScreenProps {
   onHistorySaved: () => void;
 }
 
-type AudioMode = 'single' | 'dual' | 'transcribe';
+type AudioMode = 'single' | 'dual' | 'transcribe' | 'translate';
 
 const TONE_STYLES = [
   'Energetic YouTuber',
@@ -29,6 +33,21 @@ const TONE_STYLES = [
   'Calm Documentary',
   'News Anchor',
   'Cinematic Storyteller',
+] as const;
+
+const TRANSLATE_TARGETS = [
+  { code: 'es', label: 'Spanish (Español)' },
+  { code: 'hi', label: 'Hindi (हिन्दी)' },
+  { code: 'ur', label: 'Urdu (اردو)' },
+  { code: 'ar', label: 'Arabic (العربية)' },
+  { code: 'fr', label: 'French (Français)' },
+  { code: 'de', label: 'German (Deutsch)' },
+  { code: 'pt', label: 'Portuguese (Português)' },
+  { code: 'tr', label: 'Turkish (Türkçe)' },
+  { code: 'id', label: 'Indonesian (Bahasa Indonesia)' },
+  { code: 'ja', label: 'Japanese (日本語)' },
+  { code: 'ko', label: 'Korean (한국어)' },
+  { code: 'en', label: 'English' },
 ] as const;
 
 const SAMPLE_PODCAST_DIALOGUE = `Alex: Welcome back! Today we are breaking down how small YouTube channels beat the algorithm.
@@ -87,16 +106,147 @@ export const AudioGenerationScreen: React.FC<AudioGenerationScreenProps> = ({
   const [transcript, setTranscript] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Live Speech-to-Speech Translation state (gemini-4-live-translate)
+  const [targetLangCode, setTargetLangCode] = useState<string>('es');
+  const [translateVoice, setTranslateVoice] = useState<string>('mirror');
+  const [translatingActive, setTranslatingActive] = useState(false);
+  const [translatingConnecting, setTranslatingConnecting] = useState(false);
+  const [sourceLines, setSourceLines] = useState('');
+  const [translatedLines, setTranslatedLines] = useState('');
+  const [translateLevel, setTranslateLevel] = useState(0);
+  const translateWsRef = useRef<WebSocket | null>(null);
+  const translateStopMicRef = useRef<(() => void) | null>(null);
+  const translatePlayerRef = useRef<Pcm24kPlayer | null>(null);
+
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [playbackRate, setPlaybackRate] = useState(1);
 
+  const stopLiveTranslator = async (saveToHistory = false) => {
+    translateStopMicRef.current?.();
+    translateStopMicRef.current = null;
+    if (translateWsRef.current) {
+      try {
+        translateWsRef.current.close();
+      } catch {
+        // Ignore
+      }
+      translateWsRef.current = null;
+    }
+    translatePlayerRef.current?.close();
+    translatePlayerRef.current = null;
+    setTranslatingActive(false);
+    setTranslatingConnecting(false);
+    setTranslateLevel(0);
+
+    if (saveToHistory && (sourceLines.trim() || translatedLines.trim())) {
+      const targetLabel =
+        TRANSLATE_TARGETS.find((t) => t.code === targetLangCode)?.label || targetLangCode;
+      try {
+        await saveHistoryItem({
+          id: `tr_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          userId: user.id,
+          type: 'transcript',
+          title: `Live Translation -> ${targetLabel}`,
+          subtitle: `Speech-to-Speech · ${targetLabel}`,
+          language: targetLabel,
+          createdAt: Date.now(),
+          transcriptText: `Original:\n${sourceLines.trim()}\n\nTranslated (${targetLabel}):\n${translatedLines.trim()}`,
+        });
+        onHistorySaved();
+      } catch {
+        // Ignore
+      }
+    }
+  };
+
+  const startLiveTranslator = async () => {
+    if (translatingActive) {
+      await stopLiveTranslator(true);
+      return;
+    }
+
+    setError(null);
+    setTranslatingConnecting(true);
+    setSourceLines('');
+    setTranslatedLines('');
+
+    const player = new Pcm24kPlayer();
+    translatePlayerRef.current = player;
+
+    try {
+      const ws = new WebSocket(
+        buildLiveWsUrl({
+          mode: 'translate',
+          target: targetLangCode,
+          voice: translateVoice,
+        })
+      );
+      translateWsRef.current = ws;
+
+      ws.onmessage = (evt) => {
+        const msg = JSON.parse(evt.data) as {
+          ready?: boolean;
+          audio?: string;
+          inputTranscript?: string;
+          outputTranscript?: string;
+          error?: string;
+        };
+        if (msg.error) {
+          setError(msg.error);
+          void stopLiveTranslator(false);
+          return;
+        }
+        if (msg.ready) {
+          setTranslatingConnecting(false);
+          setTranslatingActive(true);
+        }
+        if (msg.inputTranscript) {
+          setSourceLines((prev) => `${prev}${msg.inputTranscript}`);
+        }
+        if (msg.outputTranscript) {
+          setTranslatedLines((prev) => `${prev}${msg.outputTranscript}`);
+        }
+        if (msg.audio) {
+          player.enqueueBase64Pcm(msg.audio);
+        }
+      };
+
+      ws.onerror = () => {
+        setError('Live translation connection failed. Please retry.');
+        void stopLiveTranslator(false);
+      };
+
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve();
+        setTimeout(() => reject(new Error('Live translator connection timed out.')), 8000);
+      });
+
+      const stopMic = await startMicPcmStream({
+        onAudioChunk: (base64Pcm, level) => {
+          setTranslateLevel(level);
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ audio: base64Pcm }));
+          }
+        },
+      });
+      translateStopMicRef.current = stopMic;
+      setTranslatingConnecting(false);
+      setTranslatingActive(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to start microphone for Live Translation.');
+      await stopLiveTranslator(false);
+    }
+  };
+
   useEffect(() => {
     return () => {
       if (audioUrl) URL.revokeObjectURL(audioUrl);
+      void stopLiveTranslator(false);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [audioUrl]);
 
   const handleGenerate = async () => {
@@ -245,28 +395,30 @@ export const AudioGenerationScreen: React.FC<AudioGenerationScreenProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
           <h1 className="font-display text-2xl sm:text-3xl font-bold text-white tracking-tight">
-            Audio Studio
+            Audio &amp; Translate Studio
           </h1>
           <p className="text-sm text-slate-300 mt-1">
-            Generate single-voice narration, dual-speaker podcasts, or transcribe audio files with Gemini.
+            Generate single-voice narration, 2-speaker podcasts, audio transcripts, or real-time speech translation.
           </p>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          <Globe className="w-4 h-4 text-violet-300 shrink-0" />
-          <select
-            aria-label="Audio Language"
-            value={language}
-            onChange={(e) => setLanguage(e.target.value)}
-            className="glass-input min-h-[42px] rounded-xl px-3.5 text-sm text-white bg-[#0b0e20]"
-          >
-            {SUPPORTED_LANGUAGES.map((lang) => (
-              <option key={lang.value} value={lang.value} className="bg-[#0b0e20] text-white">
-                {lang.label} ({lang.native})
-              </option>
-            ))}
-          </select>
-        </div>
+        {audioMode !== 'translate' && (
+          <div className="flex items-center gap-2 shrink-0">
+            <Globe className="w-4 h-4 text-violet-300 shrink-0" />
+            <select
+              aria-label="Audio Language"
+              value={language}
+              onChange={(e) => setLanguage(e.target.value)}
+              className="glass-input min-h-[42px] rounded-xl px-3.5 text-sm text-white bg-[#0b0e20]"
+            >
+              {SUPPORTED_LANGUAGES.map((lang) => (
+                <option key={lang.value} value={lang.value} className="bg-[#0b0e20] text-white">
+                  {lang.label} ({lang.native})
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
       </div>
 
       {/* Mode Selector */}
@@ -274,6 +426,7 @@ export const AudioGenerationScreen: React.FC<AudioGenerationScreenProps> = ({
         <button
           type="button"
           onClick={() => {
+            if (translatingActive) void stopLiveTranslator(false);
             setAudioMode('single');
             setError(null);
           }}
@@ -290,6 +443,7 @@ export const AudioGenerationScreen: React.FC<AudioGenerationScreenProps> = ({
         <button
           type="button"
           onClick={() => {
+            if (translatingActive) void stopLiveTranslator(false);
             setAudioMode('dual');
             setError(null);
             if (!text.trim()) setText(SAMPLE_PODCAST_DIALOGUE);
@@ -307,6 +461,7 @@ export const AudioGenerationScreen: React.FC<AudioGenerationScreenProps> = ({
         <button
           type="button"
           onClick={() => {
+            if (translatingActive) void stopLiveTranslator(false);
             setAudioMode('transcribe');
             setError(null);
           }}
@@ -317,11 +472,163 @@ export const AudioGenerationScreen: React.FC<AudioGenerationScreenProps> = ({
           }`}
         >
           <Mic className="w-4 h-4" />
-          <span>Transcribe Audio</span>
+          <span>Transcribe File</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setAudioMode('translate');
+            setError(null);
+          }}
+          className={`min-h-[40px] px-4 rounded-xl text-xs sm:text-sm font-medium inline-flex items-center gap-2 transition-all whitespace-nowrap ${
+            audioMode === 'translate'
+              ? 'bg-gradient-to-r from-sky-500 via-violet-600 to-rose-500 text-white shadow-md'
+              : 'text-slate-300 hover:text-white'
+          }`}
+        >
+          <Languages className="w-4 h-4" />
+          <span>Live Speech Translator</span>
         </button>
       </div>
 
-      {audioMode === 'transcribe' ? (
+      {audioMode === 'translate' ? (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          <div className="lg:col-span-5 glass-panel rounded-3xl p-5 sm:p-6 space-y-5">
+            <div className="space-y-1.5">
+              <h2 className="text-base font-semibold text-white">Real-Time Speech Interpreter</h2>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                Speak in any language and hear instant live voice translation powered by Gemini Live Translate.
+              </p>
+            </div>
+
+            <div>
+              <label htmlFor="translate-target" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Translate spoken voice into
+              </label>
+              <select
+                id="translate-target"
+                disabled={translatingActive}
+                value={targetLangCode}
+                onChange={(e) => setTargetLangCode(e.target.value)}
+                className="glass-input w-full min-h-[44px] rounded-xl px-3.5 text-sm text-white bg-[#0b0e20] disabled:opacity-60"
+              >
+                {TRANSLATE_TARGETS.map((t) => (
+                  <option key={t.code} value={t.code}>
+                    {t.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="translate-voice" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Output voice
+              </label>
+              <select
+                id="translate-voice"
+                disabled={translatingActive}
+                value={translateVoice}
+                onChange={(e) => setTranslateVoice(e.target.value)}
+                className="glass-input w-full min-h-[44px] rounded-xl px-3.5 text-sm text-white bg-[#0b0e20] disabled:opacity-60"
+              >
+                <option value="mirror">Mirror speaker&apos;s own voice (Recommended)</option>
+                {TTS_VOICES.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.label} — {v.tone}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <button
+              type="button"
+              disabled={translatingConnecting}
+              onClick={() => void startLiveTranslator()}
+              className={`w-full min-h-[48px] rounded-xl text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-lg transition-all ${
+                translatingActive
+                  ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                  : 'bg-gradient-to-r from-sky-500 via-violet-600 to-rose-500 hover:brightness-110 text-white'
+              }`}
+            >
+              {translatingActive ? (
+                <>
+                  <Square className="w-4 h-4 fill-white" />
+                  <span>Stop &amp; Save Translation</span>
+                </>
+              ) : (
+                <>
+                  <AudioWaveform className="w-4 h-4" />
+                  <span>{translatingConnecting ? 'Connecting...' : 'Start Live Translator'}</span>
+                </>
+              )}
+            </button>
+
+            {translatingActive && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] text-sky-300">
+                  <span>Microphone active</span>
+                  <span>Speak clearly</span>
+                </div>
+                <div className="h-2 rounded-full bg-white/10 overflow-hidden">
+                  <div
+                    className="h-full bg-gradient-to-r from-sky-400 to-violet-500 transition-all duration-75"
+                    style={{ width: `${Math.max(8, Math.round(translateLevel * 100))}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {error && (
+              <div role="alert" className="rounded-xl bg-rose-500/15 border border-rose-400/35 p-3.5 text-xs text-rose-200">
+                {error}
+              </div>
+            )}
+          </div>
+
+          <div className="lg:col-span-7 glass-panel rounded-3xl p-5 sm:p-6 space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <h2 className="text-sm font-semibold text-white">Live Translation Transcript</h2>
+              {(sourceLines || translatedLines) && (
+                <CopyButton
+                  text={`Original:\n${sourceLines}\n\nTranslated:\n${translatedLines}`}
+                  label="Copy"
+                  compact
+                />
+              )}
+            </div>
+
+            {!sourceLines && !translatedLines ? (
+              <div className="py-14 text-center space-y-2">
+                <p className="text-sm font-medium text-white">Ready to translate live audio</p>
+                <p className="text-xs text-slate-400 max-w-md mx-auto">
+                  Tap &ldquo;Start Live Translator&rdquo; and speak into your microphone—Gemini speaks the translation back in real time and logs captions here.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <div className="glass-panel-subtle rounded-2xl p-4 space-y-1.5">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    What you said
+                  </p>
+                  <p className="text-sm text-slate-200 leading-relaxed whitespace-pre-wrap">
+                    {sourceLines || '...'}
+                  </p>
+                </div>
+
+                <div className="rounded-2xl bg-sky-500/10 border border-sky-400/25 p-4 space-y-1.5">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-sky-300">
+                    Translated speech
+                  </p>
+                  <p className="text-sm text-white leading-relaxed whitespace-pre-wrap">
+                    {translatedLines || '...'}
+                  </p>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      ) : audioMode === 'transcribe' ? (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           <div className="lg:col-span-5 glass-panel rounded-3xl p-5 sm:p-6 space-y-4">
             <input
