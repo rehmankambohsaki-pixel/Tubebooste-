@@ -91,6 +91,23 @@ async function ensureUserProfile(
   try {
     existingSnap = await getDoc(docRef);
   } catch (err) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+    if (msg.includes('offline') || msg.includes('unavailable')) {
+      const fallbackName = (overrides?.fullName || fbUser.displayName || fbUser.email?.split('@')[0] || 'Creator')
+        .trim()
+        .slice(0, 120);
+      return {
+        id: fbUser.uid,
+        fullName: fallbackName,
+        email: (fbUser.email || '').slice(0, 200),
+        username: sanitizeUsername(overrides?.username, fallbackName),
+        defaultLanguage: 'English',
+        photoURL: fbUser.photoURL ?? undefined,
+        provider: overrides?.provider || fbUser.providerData?.[0]?.providerId,
+        emailVerified: fbUser.emailVerified,
+        createdAt: Date.now(),
+      };
+    }
     handleFirestoreError(err, OperationType.GET, path);
   }
 
@@ -137,7 +154,10 @@ async function ensureUserProfile(
   try {
     await setDoc(docRef, profilePayload);
   } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, path);
+    const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+    if (!msg.includes('offline') && !msg.includes('unavailable')) {
+      handleFirestoreError(err, OperationType.CREATE, path);
+    }
   }
 
   return {
